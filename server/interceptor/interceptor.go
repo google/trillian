@@ -41,6 +41,11 @@ const (
 	insufficientTokensReason = "insufficient_tokens"
 	getTreeStage             = "get_tree"
 	getTokensStage           = "get_tokens"
+
+	// unknownTreeLabel is the tree ID label used for requests whose tree
+	// couldn't be fetched or validated. The caller-supplied tree ID isn't used,
+	// as each distinct value would create a new time series that is never freed.
+	unknownTreeLabel = "unknown"
 )
 
 var (
@@ -111,15 +116,15 @@ func initMetrics(mf monitoring.MetricFactory) {
 	requestDeniedCounter = mf.NewCounter(
 		"interceptor_request_denied_count",
 		"Number of requests by denied, labeled according to the reason for denial",
-		"reason", monitoring.TreeIDLabel, "quota_user")
+		"reason", monitoring.TreeIDLabel)
 	contextErrCounter = mf.NewCounter(
 		"interceptor_context_err_counter",
 		"Total number of times request context has been cancelled or deadline exceeded by stage",
 		"stage")
 }
 
-func incRequestDeniedCounter(reason string, treeID int64, quotaUser string) {
-	requestDeniedCounter.Inc(reason, fmt.Sprint(treeID), quotaUser)
+func incRequestDeniedCounter(reason, treeLabel string) {
+	requestDeniedCounter.Inc(reason, treeLabel)
 }
 
 // UnaryInterceptor executes the TrillianInterceptor logic for unary RPCs.
@@ -158,11 +163,10 @@ func (tp *trillianProcessor) Before(ctx context.Context, req interface{}, method
 	info, err := newRPCInfo(req)
 	if err != nil {
 		klog.Warningf("Failed to read tree info: %v", err)
-		incRequestDeniedCounter(badInfoReason, 0, "")
+		incRequestDeniedCounter(badInfoReason, "0")
 		return ctx, err
 	}
 	tp.info = info
-	requestCounter.Inc(fmt.Sprint(info.treeID))
 
 	// TODO(codingllama): Add auth interception
 
@@ -170,21 +174,25 @@ func (tp *trillianProcessor) Before(ctx context.Context, req interface{}, method
 		tree, err := trees.GetTree(
 			ctx, tp.parent.admin, info.treeID, trees.NewGetOpts(trees.Admin, info.treeTypes...))
 		if err != nil {
-			incRequestDeniedCounter(badTreeReason, info.treeID, info.quotaUsers)
+			requestCounter.Inc(unknownTreeLabel)
+			incRequestDeniedCounter(badTreeReason, unknownTreeLabel)
 			return ctx, err
 		}
+		requestCounter.Inc(fmt.Sprint(info.treeID))
 		if err := ctx.Err(); err != nil {
 			contextErrCounter.Inc(getTreeStage)
 			return ctx, err
 		}
 		ctx = trees.NewContext(ctx, tree)
+	} else {
+		requestCounter.Inc(fmt.Sprint(info.treeID))
 	}
 
 	if info.tokens > 0 && len(info.specs) > 0 {
 		err := tp.parent.qm.GetTokens(ctx, info.tokens, info.specs)
 		if err != nil {
 			if !tp.parent.quotaDryRun {
-				incRequestDeniedCounter(insufficientTokensReason, info.treeID, info.quotaUsers)
+				incRequestDeniedCounter(insufficientTokensReason, fmt.Sprint(info.treeID))
 				return ctx, status.Errorf(codes.ResourceExhausted, "quota exhausted: %v", err)
 			}
 			klog.Warningf("(quotaDryRun) Request %+v not denied due to dry run mode: %v", req, err)
@@ -300,8 +308,6 @@ type rpcInfo struct {
 
 	specs  []quota.Spec
 	tokens int
-	// Single string describing all of the users against which quota is requested.
-	quotaUsers string
 }
 
 // chargable is satisfied by request proto messages which contain a GetChargeTo
@@ -432,10 +438,6 @@ func newRPCInfo(req interface{}) (*rpcInfo, error) {
 
 		for _, user := range chargedUsers(req) {
 			info.specs = append(info.specs, quota.Spec{Group: quota.User, Kind: kind, User: user})
-			if len(info.quotaUsers) > 0 {
-				info.quotaUsers += "+"
-			}
-			info.quotaUsers += user
 		}
 		info.specs = append(info.specs, []quota.Spec{
 			{Group: quota.Tree, Kind: kind, TreeID: info.treeID},

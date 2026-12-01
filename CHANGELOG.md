@@ -2,6 +2,8 @@
 
 ## HEAD
 
+* Bound the label values of the interceptor metrics: requests for a tree that can't be fetched are counted under `tree_id="unknown"` instead of the caller-supplied ID, and `interceptor_request_denied_count` no longer has a `quota_user` label.
+
 ## v1.8.0
 
 * Recommended go version for development: 1.26
