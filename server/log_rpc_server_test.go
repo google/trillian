@@ -32,6 +32,7 @@ import (
 	"github.com/google/trillian/storage"
 	stestonly "github.com/google/trillian/storage/testonly"
 	"github.com/google/trillian/storage/tree"
+	"github.com/google/trillian/trees"
 	"github.com/google/trillian/types"
 	"github.com/google/trillian/util/clock"
 	"github.com/transparency-dev/merkle/compact"
@@ -443,6 +444,32 @@ func TestAddSequencedLeaves(t *testing.T) {
 	}
 	if result.Leaf != nil {
 		t.Errorf("AddSequencedLeaves().Leaf=%v; want nil", result.Leaf)
+	}
+}
+
+// A DRAINING or FROZEN tree must not accept new entries. QueueLeaf already
+// enforces this for LOG trees, and AddSequencedLeaves must do the same for
+// PREORDERED_LOG trees.
+func TestAddSequencedLeavesRejectedWhenNotActive(t *testing.T) {
+	for _, state := range []trillian.TreeState{trillian.TreeState_DRAINING, trillian.TreeState_FROZEN} {
+		t.Run(state.String(), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			// No expectations: any storage write fails the test.
+			mockStorage := storage.NewMockLogStorage(ctrl)
+			server := NewTrillianLogRPCServer(extension.Registry{LogStorage: mockStorage}, fakeTimeSource)
+
+			tree := addTreeID(stestonly.PreorderedLogTree, logID3)
+			tree.TreeState = state
+			ctx := trees.NewContext(context.Background(), tree)
+			req := &trillian.AddSequencedLeavesRequest{
+				LogId:  logID3,
+				Leaves: []*trillian.LogLeaf{{LeafValue: []byte("new entry"), LeafIndex: 0}},
+			}
+			_, err := server.AddSequencedLeaves(ctx, req)
+			if got, want := status.Code(err), codes.PermissionDenied; got != want {
+				t.Errorf("AddSequencedLeaves() on a %v tree: err=%v, want code %v", state, err, want)
+			}
+		})
 	}
 }
 
