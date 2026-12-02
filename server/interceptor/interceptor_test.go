@@ -18,12 +18,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/trillian"
+	"github.com/google/trillian/monitoring"
 	"github.com/google/trillian/quota"
 	"github.com/google/trillian/quota/etcd/quotapb"
 	"github.com/google/trillian/storage"
@@ -757,4 +759,58 @@ func (f *fakeInterceptor) run(ctx context.Context, req interface{}, info *grpc.U
 		return nil, f.err
 	}
 	return handler(context.WithValue(ctx, f.key, f.val), req)
+}
+
+// labelRecorder is a monitoring.MetricFactory whose counters record every set
+// of label values they are given.
+type labelRecorder struct {
+	monitoring.InertMetricFactory
+	sets map[string]bool
+}
+
+func (r *labelRecorder) NewCounter(name, help string, labelNames ...string) monitoring.Counter {
+	return recordingCounter{r: r, name: name}
+}
+
+type recordingCounter struct {
+	r    *labelRecorder
+	name string
+}
+
+func (c recordingCounter) Inc(labelVals ...string) { c.Add(1, labelVals...) }
+func (c recordingCounter) Add(_ float64, labelVals ...string) {
+	c.r.sets[c.name+"{"+strings.Join(labelVals, ",")+"}"] = true
+}
+func (c recordingCounter) Value(...string) float64 { return 0 }
+
+// The tree ID and ChargeTo users in a request are chosen by the caller. Using
+// them as metric labels before the tree is validated creates a new time series
+// per request, which the server keeps for its lifetime.
+func TestTrillianInterceptor_MetricLabelsAreBounded(t *testing.T) {
+	oldReq, oldDenied, oldCtxErr := requestCounter, requestDeniedCounter, contextErrCounter
+	defer func() { requestCounter, requestDeniedCounter, contextErrCounter = oldReq, oldDenied, oldCtxErr }()
+	ctrl := gomock.NewController(t)
+	admin := storage.NewMockAdminStorage(ctrl)
+	adminTX := storage.NewMockReadOnlyAdminTX(ctrl)
+	admin.EXPECT().Snapshot(gomock.Any()).AnyTimes().Return(adminTX, nil)
+	adminTX.EXPECT().GetTree(gomock.Any(), gomock.Any()).AnyTimes().Return(nil, status.Error(codes.NotFound, "tree not found"))
+	adminTX.EXPECT().Close().AnyTimes().Return(nil)
+	intercept := New(admin, quota.Noop(), false /* quotaDryRun */, nil /* mf */)
+	// New initializes the metrics once per process, so replace them afterwards.
+	rec := &labelRecorder{sets: map[string]bool{}}
+	initMetrics(rec)
+
+	const requests = 100
+	for i := 0; i < requests; i++ {
+		req := &trillian.GetLatestSignedLogRootRequest{
+			LogId:    int64(1_000_000 + i), // A different tree that doesn't exist each time.
+			ChargeTo: &trillian.ChargeTo{User: []string{fmt.Sprintf("user-%d", i)}},
+		}
+		if _, err := intercept.NewProcessor().Before(context.Background(), req, "/trillian.TrillianLog/GetLatestSignedLogRoot"); err == nil {
+			t.Fatal("Before() for an unknown tree returned nil error")
+		}
+	}
+	if got := len(rec.sets); got > 2 {
+		t.Errorf("%d requests for unknown trees created %d distinct metric label sets, want at most 2: %v", requests, got, rec.sets)
+	}
 }
