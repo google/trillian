@@ -2,6 +2,8 @@
 
 ## HEAD
 
+* `AddSequencedLeaves` rejects new entries for `PREORDERED_LOG` trees in the `DRAINING` state with `PermissionDenied`, as `QueueLeaf` does for `LOG` trees.
+
 ## v1.8.0
 
 * Recommended go version for development: 1.26
