@@ -24,9 +24,9 @@ give incorrect results.
 
 ### Subtree Stratification
 
-As an optimization, the tree is not stored as a set of raw nodes but at as a collection of subtrees.
+As an optimization, the tree is not stored as a set of raw nodes but as a collection of subtrees.
 
-Currently, subtrees must be be a multiple of 8 levels deep (referred to as `strataDepth` in the
+Currently, subtrees must be a multiple of 8 levels deep (referred to as `strataDepth` in the
 code) so it's not allowed to have e.g. a 7 level depth but 8 or 16 is fine. Only the bottom level
 nodes (the "leaves") of each subtree are physically stored. Intermediate subtree nodes are rehashed
 from the "leaves" when the subtree is loaded into memory. See `storage/cache/subtree_cache.go` for
